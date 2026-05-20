@@ -1,14 +1,20 @@
 <?php
 /**
  * smtp_mailer.php
- * Email sender using PHP's built-in mail() function.
+ * Email sender. Uses authenticated SMTP (raw socket, no external library)
+ * when credentials are configured in clinic_settings; falls back to PHP's
+ * mail() helper otherwise.
  *
  * USAGE:
  *   require_once __DIR__ . '/smtp_mailer.php';
  *   $ok = smtp_send_email($to, $toName, $subject, $htmlBody, $textBody);
  *
- * CONFIGURATION — edit the constants below OR set PHP environment variables
- * (Environment variables take precedence, constants are the fallback.)
+ * SMTP credentials are read from clinic_settings: smtp_host, smtp_port,
+ * smtp_username, smtp_password, smtp_encryption (ssl|tls; auto-picked by
+ * port when blank), and smtp_from_name. The global $conn (mysqli) from
+ * db_connect.php must be in scope for DB lookup to work.
+ *
+ * The constants below are used only by the mail() fallback path.
  */
 
 // ─── Edit these to match your sending mailbox ────────────────────────────────
@@ -24,33 +30,184 @@ if (!defined('SMTP_REPLY_TO')) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Send an email via PHP's built-in mail() function.
+ * Pull SMTP credentials out of the clinic_settings table. Returns null when
+ * SMTP isn't fully configured (any required field empty) so the caller can
+ * fall back to PHP's mail() helper.
+ */
+function _smtp_load_settings_from_db() {
+    global $conn;
+    if (!isset($conn) || !$conn || !($conn instanceof mysqli)) return null;
+
+    $rows = @mysqli_query($conn,
+        "SELECT setting_key, setting_value FROM clinic_settings
+         WHERE setting_key IN ('smtp_host','smtp_port','smtp_username','smtp_password',
+                               'smtp_encryption','smtp_from_name')");
+    if (!$rows) return null;
+
+    $cfg = [];
+    while ($r = mysqli_fetch_assoc($rows)) {
+        $cfg[$r['setting_key']] = $r['setting_value'];
+    }
+
+    if (empty($cfg['smtp_host']) || empty($cfg['smtp_username']) || empty($cfg['smtp_password'])) {
+        return null;
+    }
+
+    $port = (int) ($cfg['smtp_port'] ?? 465);
+    if ($port <= 0) $port = 465;
+
+    // smtp_encryption is optional; default by port (465=SSL, 587=STARTTLS).
+    $enc = strtolower(trim($cfg['smtp_encryption'] ?? ''));
+    if ($enc === '') {
+        $enc = ($port === 465) ? 'ssl' : 'tls';
+    }
+
+    return [
+        'host'      => $cfg['smtp_host'],
+        'port'      => $port,
+        'username'  => $cfg['smtp_username'],
+        'password'  => $cfg['smtp_password'],
+        'encryption'=> $enc,
+        'from_name' => $cfg['smtp_from_name'] ?? '',
+    ];
+}
+
+/**
+ * Read a single line from the SMTP socket, including multi-line continuations
+ * (lines that start with "NNN-"). Returns the full reply text.
+ */
+function _smtp_read($fp) {
+    $reply = '';
+    while (($line = fgets($fp, 8192)) !== false) {
+        $reply .= $line;
+        // 4th char is "-" for continuation, " " for the final line.
+        if (isset($line[3]) && $line[3] === ' ') break;
+    }
+    return $reply;
+}
+
+/**
+ * Issue an SMTP command and assert the reply starts with the expected code.
+ */
+function _smtp_cmd($fp, $cmd, $expect) {
+    fwrite($fp, $cmd . "\r\n");
+    $reply = _smtp_read($fp);
+    if (strncmp($reply, (string) $expect, strlen((string) $expect)) !== 0) {
+        error_log("SMTP cmd failed [" . trim($cmd) . "] expected $expect got: " . trim($reply));
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Send an email via raw SMTP (no PHPMailer dependency). Supports SSL (port 465)
+ * and STARTTLS (port 587). Returns true on success, false on any error.
+ */
+function _smtp_send_via_socket(array $cfg, $toEmail, $subject, $headers, $htmlBody) {
+    $host = $cfg['host'];
+    $port = (int) $cfg['port'];
+    $enc  = $cfg['encryption'];
+
+    $remote = ($enc === 'ssl') ? 'ssl://' . $host : $host;
+    $errno = 0; $errstr = '';
+    $fp = @stream_socket_client($remote . ':' . $port, $errno, $errstr, 15,
+        STREAM_CLIENT_CONNECT);
+    if (!$fp) {
+        error_log("SMTP connect failed to $remote:$port — $errstr ($errno)");
+        return false;
+    }
+    stream_set_timeout($fp, 15);
+
+    // Banner
+    $banner = _smtp_read($fp);
+    if (strncmp($banner, '220', 3) !== 0) {
+        error_log('SMTP no 220 banner: ' . trim($banner));
+        fclose($fp);
+        return false;
+    }
+
+    $localHost = $_SERVER['SERVER_NAME'] ?? 'localhost';
+
+    if (!_smtp_cmd($fp, "EHLO $localHost", '250')) { fclose($fp); return false; }
+
+    if ($enc === 'tls') {
+        if (!_smtp_cmd($fp, 'STARTTLS', '220')) { fclose($fp); return false; }
+        if (!@stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+            error_log('SMTP STARTTLS handshake failed');
+            fclose($fp);
+            return false;
+        }
+        if (!_smtp_cmd($fp, "EHLO $localHost", '250')) { fclose($fp); return false; }
+    }
+
+    if (!_smtp_cmd($fp, 'AUTH LOGIN', '334'))                       { fclose($fp); return false; }
+    if (!_smtp_cmd($fp, base64_encode($cfg['username']), '334'))    { fclose($fp); return false; }
+    if (!_smtp_cmd($fp, base64_encode($cfg['password']), '235'))    { fclose($fp); return false; }
+
+    if (!_smtp_cmd($fp, 'MAIL FROM:<' . $cfg['username'] . '>', '250')) { fclose($fp); return false; }
+    if (!_smtp_cmd($fp, 'RCPT TO:<' . $toEmail . '>', '250'))           { fclose($fp); return false; }
+    if (!_smtp_cmd($fp, 'DATA', '354'))                                 { fclose($fp); return false; }
+
+    // RFC 5321 §4.5.2: lines starting with "." must be doubled.
+    $body = preg_replace('/^\./m', '..', $htmlBody);
+    $payload = "To: <$toEmail>\r\nSubject: $subject\r\n" . $headers . "\r\n" . $body . "\r\n.";
+    if (!_smtp_cmd($fp, $payload, '250')) { fclose($fp); return false; }
+
+    @fwrite($fp, "QUIT\r\n");
+    fclose($fp);
+    return true;
+}
+
+/**
+ * Send an email. Prefers real SMTP (using credentials from clinic_settings)
+ * and falls back to PHP's mail() helper when SMTP is not configured.
  *
  * @param string $toEmail   Recipient email address
  * @param string $toName    Recipient display name
  * @param string $subject   Email subject
  * @param string $htmlBody  HTML email body
- * @param string $textBody  Plain-text fallback (unused by mail(); kept for API
- *                          compatibility with the previous SMTP implementation)
+ * @param string $textBody  Plain-text fallback (kept for API compatibility)
  * @return bool             true on success, false on failure
  */
 function smtp_send_email($toEmail, $toName, $subject, $htmlBody, $textBody = '') {
-    // Resolve config — env vars override constants
+    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
+        error_log("smtp_send_email(): invalid recipient email address: $toEmail");
+        return false;
+    }
+
+    // Try real SMTP first using DB-stored credentials.
+    $cfg = _smtp_load_settings_from_db();
+    if ($cfg !== null) {
+        $fromAddr = $cfg['username'];
+        $fromName = $cfg['from_name'] !== '' ? $cfg['from_name']
+                    : (getenv('SMTP_FROM_NAME') ?: SMTP_FROM_NAME);
+
+        $encodedFromName = '=?UTF-8?B?' . base64_encode($fromName) . '?=';
+        $encodedSubject  = '=?UTF-8?B?' . base64_encode($subject)  . '?=';
+
+        $headers  = "From: $encodedFromName <$fromAddr>\r\n";
+        $headers .= "Reply-To: <$fromAddr>\r\n";
+        $headers .= "MIME-Version: 1.0\r\n";
+        $headers .= "Content-Type: text/html; charset=UTF-8\r\n";
+        $headers .= "Content-Transfer-Encoding: 8bit\r\n";
+        $headers .= "Date: " . date('r') . "\r\n";
+        $headers .= "Message-ID: <" . bin2hex(random_bytes(8)) . '@' . ($_SERVER['SERVER_NAME'] ?? 'alagapp.site') . ">\r\n";
+        $headers .= "X-Mailer: AlagApp/SMTP\r\n";
+
+        if (_smtp_send_via_socket($cfg, $toEmail, $encodedSubject, $headers, $htmlBody)) {
+            return true;
+        }
+        error_log("SMTP send failed for $toEmail, falling back to mail().");
+    }
+
+    // Fallback: PHP's mail() (used when SMTP isn't configured, or SMTP fails).
     $from     = getenv('SMTP_FROM_EMAIL') ?: SMTP_FROM_EMAIL;
     $fromName = getenv('SMTP_FROM_NAME')  ?: SMTP_FROM_NAME;
     $replyTo  = getenv('SMTP_REPLY_TO')   ?: SMTP_REPLY_TO;
 
-    // Validate recipient email address before attempting to send
-    if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
-        error_log("mail(): invalid recipient email address: $toEmail");
-        return false;
-    }
-
-    // Encode sender display name and subject for UTF-8 safety
     $encodedFromName = '=?UTF-8?B?' . base64_encode($fromName) . '?=';
     $encodedSubject  = '=?UTF-8?B?' . base64_encode($subject)  . '?=';
 
-    // Build headers — use "\r\n" line breaks per RFC 2822
     $headers  = "From: $encodedFromName <$from>\r\n";
     $headers .= "Reply-To: <$replyTo>\r\n";
     $headers .= "Return-Path: <$from>\r\n";
@@ -59,13 +216,7 @@ function smtp_send_email($toEmail, $toName, $subject, $htmlBody, $textBody = '')
     $headers .= "Content-Transfer-Encoding: 8bit\r\n";
     $headers .= "X-Mailer: PHP/" . phpversion() . "\r\n";
 
-    // Optional 5th parameter: set the envelope sender. Helps with SPF alignment
-    // on shared hosting. Only appended if safe_mode-style restrictions are off.
-    $additionalParams = '-f' . $from;
-
-    // PHP's mail() returns false on outright failure; true means the message
-    // was accepted by the local MTA for delivery (not that it arrived).
-    $sent = @mail($toEmail, $encodedSubject, $htmlBody, $headers, $additionalParams);
+    $sent = @mail($toEmail, $encodedSubject, $htmlBody, $headers, '-f' . $from);
 
     if (!$sent) {
         $err = error_get_last();
