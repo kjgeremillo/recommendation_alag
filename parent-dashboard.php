@@ -2,7 +2,22 @@
 require 'db_connect.php';
 require_once __DIR__ . '/smtp_mailer.php';
 
-
+// Lazy "appointment is today" reminder trigger. Runs at most once per PHP
+// session per calendar day so a refresh-happy parent doesn't hammer the
+// query. The function itself is idempotent (checks notifications table),
+// so this is just a small extra guard.
+if (function_exists('send_appointment_today_reminders')) {
+    if (session_status() === PHP_SESSION_NONE) { @session_start(); }
+    $today_key = date('Y-m-d');
+    if (($_SESSION['_today_reminders_run_on'] ?? null) !== $today_key) {
+        try {
+            send_appointment_today_reminders($conn);
+        } catch (Throwable $e) {
+            error_log('send_appointment_today_reminders failed: ' . $e->getMessage());
+        }
+        $_SESSION['_today_reminders_run_on'] = $today_key;
+    }
+}
 
 // AJAX endpoint to return medical records for a child (used by the Medical Records modal).
 // Request: parent-dashboard.php?action=get_medical_records&child_id=NN
