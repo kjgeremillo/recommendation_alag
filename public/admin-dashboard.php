@@ -1,11 +1,25 @@
 <?php
 // admin-dashboard.php
 require_once 'db_connect.php';
+require_once __DIR__ . '/../smtp_mailer.php';
 
 // Check if user is logged in
 if (!isset($_SESSION['user_id'])) {
     header('Location: index.php');
     exit;
+}
+
+// Trigger "appointment is today" reminders on admin dashboard load. Idempotent.
+if (function_exists('send_appointment_today_reminders')) {
+    $today_key = date('Y-m-d');
+    if (($_SESSION['_today_reminders_run_on'] ?? null) !== $today_key) {
+        try {
+            send_appointment_today_reminders($conn);
+        } catch (Throwable $e) {
+            error_log('send_appointment_today_reminders (admin-dashboard) failed: ' . $e->getMessage());
+        }
+        $_SESSION['_today_reminders_run_on'] = $today_key;
+    }
 }
 
 // Check if user is admin
