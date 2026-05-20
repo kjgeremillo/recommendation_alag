@@ -962,13 +962,51 @@ function print_prescription($conn, $prescription_id, $doctor_id) {
     }
 }
 
+// Lookup the parent_id and a human-readable "when" string for an appointment so
+// the doctor-side approve/reject/complete handlers can email the parent.
+function _doctor_fetch_appointment_meta($conn, $appointment_id, $doctor_id) {
+    $stmt = mysqli_prepare($conn,
+        "SELECT a.appointment_date, a.appointment_time, p.parent_id
+         FROM appointments a JOIN patients p ON a.patient_id = p.id
+         WHERE a.id = ? AND a.doctor_id = ?");
+    if (!$stmt) return null;
+    mysqli_stmt_bind_param($stmt, "ii", $appointment_id, $doctor_id);
+    mysqli_stmt_execute($stmt);
+    $row = mysqli_fetch_assoc(mysqli_stmt_get_result($stmt));
+    if (!$row) return null;
+    $row['when'] = date('M j, Y', strtotime($row['appointment_date']))
+        . ' at ' . date('h:i A', strtotime($row['appointment_time']));
+    return $row;
+}
+
 function approveAppointment($conn, $data, $doctor_id) {
     $appointment_id = intval($data['appointment_id']);
+    $meta = _doctor_fetch_appointment_meta($conn, $appointment_id, $doctor_id);
     $query = "UPDATE appointments SET status = 'CONFIRMED', updated_at = NOW() WHERE id = ? AND doctor_id = ?";
     $stmt = mysqli_prepare($conn, $query);
     mysqli_stmt_bind_param($stmt, "ii", $appointment_id, $doctor_id);
-    
+
     if (mysqli_stmt_execute($stmt)) {
+        if ($meta && function_exists('send_appointment_notification')) {
+            $when = $meta['when'];
+            send_appointment_notification($conn, intval($meta['parent_id']),
+                'Appointment approved',
+                "Good news — your appointment booking on $when has been APPROVED and confirmed.",
+                $appointment_id);
+            send_appointment_notification($conn, $doctor_id,
+                'Appointment approved',
+                "You approved the appointment on $when.",
+                $appointment_id);
+            if (function_exists('get_admin_user_ids')) {
+                foreach (get_admin_user_ids($conn) as $aid) {
+                    if ((int) $aid === (int) $doctor_id) continue;
+                    send_appointment_notification($conn, (int) $aid,
+                        'Appointment approved',
+                        "Appointment #{$appointment_id} on $when was approved by the doctor.",
+                        $appointment_id);
+                }
+            }
+        }
         return ['success' => true, 'message' => 'Appointment approved successfully'];
     }
     return ['success' => false, 'message' => 'Failed to approve appointment'];
@@ -976,13 +1014,36 @@ function approveAppointment($conn, $data, $doctor_id) {
 
 function rejectAppointment($conn, $data, $doctor_id) {
     $appointment_id = intval($data['appointment_id']);
-    $reason = mysqli_real_escape_string($conn, $data['reason'] ?? '');
-    
+    $reason_raw = trim($data['reason'] ?? '');
+    $reason = mysqli_real_escape_string($conn, $reason_raw);
+    $meta = _doctor_fetch_appointment_meta($conn, $appointment_id, $doctor_id);
+
     $query = "UPDATE appointments SET status = 'CANCELLED', notes = CONCAT(COALESCE(notes, ''), ' Rejection reason: ', ?), updated_at = NOW() WHERE id = ? AND doctor_id = ?";
     $stmt = mysqli_prepare($conn, $query);
     mysqli_stmt_bind_param($stmt, "sii", $reason, $appointment_id, $doctor_id);
-    
+
     if (mysqli_stmt_execute($stmt)) {
+        if ($meta && function_exists('send_appointment_notification')) {
+            $when = $meta['when'];
+            $reason_tail = $reason_raw !== '' ? " Reason: $reason_raw" : '';
+            send_appointment_notification($conn, intval($meta['parent_id']),
+                'Appointment rejected',
+                "Your appointment on $when was rejected by the doctor and has been CANCELLED.$reason_tail",
+                $appointment_id);
+            send_appointment_notification($conn, $doctor_id,
+                'Appointment rejected',
+                "You rejected the appointment on $when.$reason_tail",
+                $appointment_id);
+            if (function_exists('get_admin_user_ids')) {
+                foreach (get_admin_user_ids($conn) as $aid) {
+                    if ((int) $aid === (int) $doctor_id) continue;
+                    send_appointment_notification($conn, (int) $aid,
+                        'Appointment rejected',
+                        "Appointment #{$appointment_id} on $when was rejected by the doctor.$reason_tail",
+                        $appointment_id);
+                }
+            }
+        }
         return ['success' => true, 'message' => 'Appointment rejected successfully'];
     }
     return ['success' => false, 'message' => 'Failed to reject appointment'];
@@ -990,11 +1051,23 @@ function rejectAppointment($conn, $data, $doctor_id) {
 
 function completeAppointment($conn, $data, $doctor_id) {
     $appointment_id = intval($data['appointment_id']);
+    $meta = _doctor_fetch_appointment_meta($conn, $appointment_id, $doctor_id);
     $query = "UPDATE appointments SET status = 'COMPLETED', updated_at = NOW() WHERE id = ? AND doctor_id = ?";
     $stmt = mysqli_prepare($conn, $query);
     mysqli_stmt_bind_param($stmt, "ii", $appointment_id, $doctor_id);
 
     if (mysqli_stmt_execute($stmt)) {
+        if ($meta && function_exists('send_appointment_notification')) {
+            $when = $meta['when'];
+            send_appointment_notification($conn, intval($meta['parent_id']),
+                'Appointment completed',
+                "The appointment on $when has been marked as completed. Thank you for visiting AlagApp Clinic.",
+                $appointment_id);
+            send_appointment_notification($conn, $doctor_id,
+                'Appointment completed',
+                "You marked the appointment on $when as completed.",
+                $appointment_id);
+        }
         return ['success' => true, 'message' => 'Appointment marked as completed'];
     }
     return ['success' => false, 'message' => 'Failed to complete appointment'];

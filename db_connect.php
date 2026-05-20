@@ -423,6 +423,93 @@ function send_user_notification($conn, $user_id, $title, $message, $type = 'SYST
 }
 
 /**
+ * For every SCHEDULED / CONFIRMED appointment happening today, send the parent
+ * a "your appointment is today" notification (bell + email). Idempotent —
+ * checks the notifications table so the same parent is not emailed twice
+ * for the same appointment on the same calendar day. Safe to call from cron
+ * or opportunistically from a page load.
+ *
+ * Returns the number of reminders sent on this invocation.
+ */
+function send_appointment_today_reminders($conn) {
+    $sent = 0;
+    $today = date('Y-m-d');
+
+    $sql = "SELECT a.id AS appointment_id, a.appointment_date, a.appointment_time,
+                   a.type, p.parent_id, p.first_name AS child_first,
+                   d.first_name AS doctor_first, d.last_name AS doctor_last
+            FROM appointments a
+            JOIN patients p ON p.id = a.patient_id
+            JOIN users d ON d.id = a.doctor_id
+            WHERE a.appointment_date = ?
+              AND a.status IN ('SCHEDULED','CONFIRMED')
+              AND NOT EXISTS (
+                  SELECT 1 FROM notifications n
+                  WHERE n.user_id = p.parent_id
+                    AND n.type = 'REMINDER'
+                    AND n.related_type = 'appointment'
+                    AND n.related_id = a.id
+                    AND DATE(n.created_at) = ?
+              )";
+    $stmt = mysqli_prepare($conn, $sql);
+    if (!$stmt) {
+        error_log('send_appointment_today_reminders prepare failed: ' . mysqli_error($conn));
+        return 0;
+    }
+    mysqli_stmt_bind_param($stmt, "ss", $today, $today);
+    if (!mysqli_stmt_execute($stmt)) {
+        error_log('send_appointment_today_reminders exec failed: ' . mysqli_stmt_error($stmt));
+        return 0;
+    }
+    $res = mysqli_stmt_get_result($stmt);
+
+    if (!function_exists('smtp_send_email')) {
+        @include_once __DIR__ . '/smtp_mailer.php';
+    }
+
+    while ($r = mysqli_fetch_assoc($res)) {
+        $time = date('h:i A', strtotime($r['appointment_time']));
+        $doctorName = 'Dr. ' . trim($r['doctor_first'] . ' ' . $r['doctor_last']);
+        $title = 'Your appointment is today';
+        $message = "Reminder: {$r['child_first']}'s appointment with {$doctorName} is TODAY at {$time}.";
+
+        // Bell entry — also doubles as the idempotency marker on the next run.
+        create_notification($conn, (int) $r['parent_id'], $title, $message,
+            'REMINDER', 'appointment', (int) $r['appointment_id'], 'ALL');
+
+        // Email
+        $u_stmt = mysqli_prepare($conn,
+            "SELECT email, first_name, last_name FROM users WHERE id = ?");
+        if ($u_stmt) {
+            mysqli_stmt_bind_param($u_stmt, "i", $r['parent_id']);
+            mysqli_stmt_execute($u_stmt);
+            $u = mysqli_fetch_assoc(mysqli_stmt_get_result($u_stmt));
+            if ($u && !empty($u['email']) && function_exists('smtp_send_email')) {
+                $name = trim(($u['first_name'] ?? '') . ' ' . ($u['last_name'] ?? ''));
+                $safeMsg = htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
+                $html = '<!DOCTYPE html><html><body style="margin:0;padding:0;background:#fdf2f8;font-family:Arial,sans-serif;">'
+                    . '<table width="100%" cellpadding="0" cellspacing="0" style="background:#fdf2f8;padding:32px 0;"><tr><td align="center">'
+                    . '<table width="520" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;border:1px solid #f0c3d4;overflow:hidden;">'
+                    . '<tr><td style="background:linear-gradient(135deg,#d03664,#ff7aa3);padding:24px 28px;">'
+                    . '<h1 style="margin:0;color:#fff;font-size:20px;font-weight:700;">AlagApp Clinic</h1>'
+                    . '<p style="margin:6px 0 0;color:#ffe0ee;font-size:13px;">Appointment Reminder</p>'
+                    . '</td></tr>'
+                    . '<tr><td style="padding:28px;">'
+                    . '<p style="margin:0 0 12px;color:#333;font-size:15px;">Hi ' . htmlspecialchars($name ?: 'there', ENT_QUOTES) . ',</p>'
+                    . '<h2 style="margin:0 0 12px;color:#d03664;font-size:18px;">' . htmlspecialchars($title, ENT_QUOTES) . '</h2>'
+                    . '<p style="margin:0 0 20px;color:#555;font-size:14px;line-height:1.6;">' . $safeMsg . '</p>'
+                    . '<p style="margin:0;color:#999;font-size:12px;">See you soon!</p>'
+                    . '</td></tr></table></td></tr></table></body></html>';
+                smtp_send_email($u['email'], $name, '[AlagApp Clinic] ' . $title, $html, $message);
+            }
+        }
+
+        $sent++;
+    }
+    return $sent;
+}
+
+/**
  * Convenience: return all admin/superadmin user IDs (used to notify clinic
  * staff about new appointments / cancellation requests).
  */
